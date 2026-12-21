@@ -543,7 +543,7 @@ class ArmTeleop:
     def __init__(self, side, scale):
         self.side, self.scale = side, scale
         self.kin = KinArm(side)
-        self.engaged = False; self.frozen = False; self.grip_armed = False; self.hot = {n: 0 for n in NAMES[:5]}
+        self.engaged = False; self.frozen = False; self.wait_release = False; self.grip_armed = False; self.hot = {n: 0 for n in NAMES[:5]}
         self.homing = None; self.reach = "ok"; self.tip_cmd = None; self.pitch_cmd = None; self.x4 = None
         self.lag_cm = 0.0                           # lag: how far (cm) the commanded jaw tip is behind the hand's goal
         self.floor_hit = False; self.roll_prev = 0.0; self.roll_acc = 0.0; self.roll_q = None; self.dbg_t = 0.0
@@ -595,6 +595,13 @@ class ArmTeleop:
             return True
         return False
 
+    def freeze(self, u_now):
+        """high load: hold where the joints are, and stay stopped until the grip is released and pressed again (12-20 fix:
+        before, a grip still held re-engaged on the very next tick, so the arm kept pushing and the record showed no freeze)"""
+        self.u = np.array(u_now, float); self.frozen = True; self.engaged = False; self.homing = None; self.wait_release = True
+        self.hot = {n: 0 for n in NAMES[:5]}
+        print(f"{self.side}: FROZEN by high load", flush=True)
+
     def homing_active(self):
         return bool(self.homing) and self.homing.get("stage") != "done"
 
@@ -643,7 +650,9 @@ class ArmTeleop:
             return
         self.homing = None
         g = c["grip"] > 0.5
-        if g and not self.engaged:
+        if not g:
+            self.wait_release = False                                       # a frozen arm re-engages only on a NEW grip press
+        if g and not self.engaged and not self.wait_release:
             anchor = self.point(self.u, "anchor")
             src = "rq" if c.get("rq") is not None else "q"                              # the orientation source is fixed for the whole grip
             self.last_rot = np.array(c[src], float)
@@ -869,7 +878,10 @@ class Teleop:
         if self.rec is not None:
             self.rec.live = live
             if live:                                          # loads are from the previous tick
+                with self.lock:
+                    hm = self.head_hist[-1] if (self.head_hist and not self.dry) else None
                 self.rec.put({"t": round(time.time(), 3), "pose": pose, "head_goal": [round(float(v), 1) for v in self.head_goal],
+                              "head_pos": None if hm is None else [round(float(hm[0]), 3), float(hm[1]), float(hm[2])],   # measured (t, pan, tilt)
                               "loads": dict(self.last_loads), "pos": dict(self.last_pos), "arms": {s: {
                                   "u": None if a.u is None else [round(float(v), 2) for v in a.u], "grip": None if a.grip is None else round(float(a.grip), 1),
                                   "engaged": a.engaged, "frozen": a.frozen, "reach": a.reach, "lag": round(a.lag_cm, 2),
@@ -913,8 +925,8 @@ class Teleop:
                 a.hot[n] = a.hot[n] + 1 if abs(loads[n]) > LOAD_STOP else 0
             if any(v >= LOAD_HITS for v in a.hot.values()):                    # freeze: goals := where the joints are
                 p = b.bus.sync_read("Present_Position", normalize=False, num_retry=2)
-                a.u = np.array([(p[n] - 2048) / TPD for n in NAMES[:5]]); a.frozen = True; a.engaged = False; a.homing = None
-                a.hot = {n: 0 for n in NAMES[:5]}
+                a.freeze([(p[n] - 2048) / TPD for n in NAMES[:5]])
+                b.write_goals({n: p[n] for n in NAMES[:5]})                     # hold now, not one tick later
         self.read_head(self.buses["left"])                            # last, so a failed read never skips arm work
         if self.tick_n % (HZ * 30) == 0 and self.peak != self.peak_printed:     # peak |load| per joint, every 30 s if it changed
             print("peak |load| " + " | ".join(f"{s}: " + " ".join(f"{SHORT[n]}={v}" for n, v in pk.items()) for s, pk in self.peak.items()),

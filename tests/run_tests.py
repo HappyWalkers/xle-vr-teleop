@@ -175,6 +175,22 @@ def test_split_session():
     assert got == [(0.0, 3.5, ["carry"]), (3.5, 6.5, ["regrasp"])], got
 
 
+def test_freeze_holds_until_grip_pressed_again():
+    """after a high-load freeze the arm must not re-engage while the grip is still held; release + press re-engages"""
+    a = T.ArmTeleop("right", 1.0); a.set_from([0, 30, -90, 60, -90], 4); q = qa((1, 0, 0), -40)
+    a.update(ctrl([0.2, 1.0, -0.3], q), 0.0)
+    assert a.engaged
+    a.freeze([1.0, 31.0, -89.0, 60.0, -90.0])
+    for k in range(1, 31):                                   # grip still held, hand still pushing: stays frozen
+        a.update(ctrl([0.2 + 0.01 * k, 1.0, -0.3], q), k / 30)
+        assert a.frozen and not a.engaged, k
+    assert np.abs(np.array(a.u) - np.array([1.0, 31.0, -89.0, 60.0, -90.0])).max() < 1e-9
+    a.update(ctrl([0.5, 1.0, -0.3], q, grip=0.0), 1.1)      # release
+    assert a.frozen and not a.engaged
+    a.update(ctrl([0.5, 1.0, -0.3], q), 1.2)                 # press again
+    assert a.engaged and not a.frozen
+
+
 def test_head_home_mapping():
     """looking 10 deg down shows the table view (HEAD_HOME) even if the head started elsewhere; the picture is drawn where you look"""
     tele = T.Teleop(True, 1.0, False); tele.head_start = (2500, 3635); tele.head_goal = [2500.0, 3635.0]
