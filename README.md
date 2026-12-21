@@ -28,7 +28,8 @@ Everything runs on the laptop. The Quest only opens a web page: a WebXR page ser
    - **Arm boards:** identified by their USB serial numbers (`BOARDS` in `xle_vr_teleop.py`). The left board also carries the head servos (IDs 7 tilt, 8 pan).
    - **Head cameras:** given by their `/dev/v4l/by-path` names (`EYES` in `lib/xle_stereo_collect.py`).
    - **Wrist cameras:** found automatically. They must be on ports 1 (left) and 2 (right) of the USB hub that also holds the arm boards. Keep that hub on its own USB controller: on a controller shared with the 1080p head cameras, there isn't enough bandwidth for both wrist cameras.
-4. **Calibration.** Calibration is read from `calibration/` and from LeRobot's folder (`~/.cache/huggingface/lerobot/calibration/robots/so_follower`). Override with `XLE_CAL_DIR` and `XLE_LEROBOT_CAL_DIR`. Session records go to `sessions/` (`XLE_VR_SESSIONS`). See `lib/xle_paths.py`.
+4. **Mains frequency.** Set `XLE_MAINS_HZ` to your mains frequency: `60` in the Americas, `50` in most of Europe, China, India and Australia. Each camera's anti-flicker setting is then set to it whenever the camera opens. Without it, LED lights can cause dark bands that move through the picture. If it is unset, the cameras' own setting is left as it is (many ship set to 50 Hz). Cameras are also held at a fixed frame rate.
+5. **Calibration.** Calibration is read from `calibration/` and from LeRobot's folder (`~/.cache/huggingface/lerobot/calibration/robots/so_follower`). Override with `XLE_CAL_DIR` and `XLE_LEROBOT_CAL_DIR`. Session records go to `sessions/` (`XLE_VR_SESSIONS`). See `lib/xle_paths.py`.
 
 ## Run
 

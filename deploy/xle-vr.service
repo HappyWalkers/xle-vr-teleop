@@ -6,6 +6,8 @@ Description=XLeRobot Meta Quest VR teleop
 [Service]
 # point these at your Python environment and your checkout
 ExecStart=%h/lerobot/.venv/bin/python -u %h/xle-vr-teleop/xle_vr_teleop.py
+# your mains frequency (60 or 50) for the cameras' anti-flicker setting, see README Setup
+Environment=XLE_MAINS_HZ=0
 # Environment=XLE_CAL_DIR=%h/xle-vr-teleop/calibration
 # Environment=XLE_VR_SESSIONS=%h/xle_vr_sessions
 KillSignal=SIGTERM

@@ -56,6 +56,7 @@ import xle_stereo_collect as C          # noqa: E402
 from xle_tip_ik import Arm as KinArm    # noqa: E402
 
 from xle_paths import CAL, CAL_DIR, REC_ROOT  # noqa: E402  (calibration and recording folders, see lib/xle_paths.py)
+from xle_v4l2 import prepare_camera       # noqa: E402  (anti-flicker setting XLE_MAINS_HZ, fixed frame rate)
 BOARDS = {"left": "5B79018185", "right": "5B79018044"}        # the left board also carries the head (IDs 7 tilt, 8 pan)
 NAMES = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper"]
 TPD = 4096 / 360.0
@@ -329,7 +330,8 @@ class WristCams:
         cap = cv2.VideoCapture(path, cv2.CAP_V4L2)
         cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG")); cap.set(3, 640); cap.set(4, 480); cap.set(cv2.CAP_PROP_FPS, 30)
         if cap.isOpened():
-            return cap
+            threading.Thread(target=prepare_camera, args=(path,), daemon=True).start()   # anti-flicker + fixed frame rate (a replug
+            return cap                    # resets them, so on every (re)open; in a thread: a flaky camera's control calls can wait)
         cap.release()
         return None
 

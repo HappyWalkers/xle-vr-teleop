@@ -56,6 +56,11 @@ class Cam(threading.Thread):
         if not cap.isOpened():
             self.err = "cannot open"
             return
+        try:                                      # anti-flicker (XLE_MAINS_HZ) + fixed frame rate; lost on replug, so at every open
+            from xle_v4l2 import prepare_camera
+            prepare_camera(self.path)
+        except Exception as e:                    # never let a camera setting stop the stream
+            print(f"camera settings for {self.path}: {e}", flush=True)
         while not self.stop:
             ok, f = cap.read()
             if ok:

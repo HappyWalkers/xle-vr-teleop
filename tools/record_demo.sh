@@ -10,6 +10,7 @@ SERVER=${XLE_VR_SERVER:-http://127.0.0.1:8443}
 CAMS=${DEMO_CAMS:-"operator=04f2:b7dd@1280x720 tabletop=32e6:9221@1920x1080"}
 STATE=${XDG_RUNTIME_DIR:-/tmp}/xle_vr_demo_dir
 FFMPEG=${FFMPEG:-ffmpeg}
+LIB=$(cd "$(dirname "$0")/../lib" && pwd)   # xle_v4l2.py: anti-flicker (XLE_MAINS_HZ) + fixed frame rate
 
 video_dev() {   # first capture node (index0) of the USB camera VENDOR:PRODUCT
   for v in /sys/class/video4linux/video*; do
@@ -27,10 +28,11 @@ start)
     dev=$(video_dev "$id")
     if [ -z "$dev" ]; then echo "$name: camera $id not found, skipped"; continue; fi
     if systemctl --user is-active --quiet "xle-demo-$name"; then echo "$name: ALREADY RECORDING (run '$0 stop' first)"; continue; fi
+    plf=$(python3 "$LIB/xle_v4l2.py" "$dev" 2>/dev/null | sed 's/^[^:]*: //')    # without the right anti-flicker: moving dark bands
     if systemd-run --user --quiet --unit="xle-demo-$name" -p KillSignal=SIGINT --collect \
       "$FFMPEG" -hide_banner -loglevel warning -nostdin -y -f v4l2 -input_format mjpeg -video_size "$size" -framerate 30 \
       -use_wallclock_as_timestamps 1 -copyts -i "$dev" -c copy "$DIR/$name.mkv"; then
-      echo "$name: $dev $size -> $DIR/$name.mkv"
+      echo "$name: $dev $size (${plf:-camera settings not set}) -> $DIR/$name.mkv"
     else
       echo "$name: FAILED to start the recorder unit"
     fi

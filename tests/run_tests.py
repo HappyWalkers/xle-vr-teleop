@@ -84,6 +84,16 @@ def test_roll_near_vertical():
         assert abs(a.u[4] - (-90 + T.ROLL_GAIN * 40)) < 2, (start, a.u[4])
 
 
+def test_camera_settings_never_raise():
+    """the camera-settings helper never raises: missing device, a file without the controls, bad XLE_MAINS_HZ values"""
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib")); import xle_v4l2 as V
+    assert V.prepare_camera("/nonexistent/video9", 60).startswith("not set")
+    assert V.prepare_camera("/dev/null", 60) == "anti-flicker not set, frame rate unchanged"
+    assert V.prepare_camera("/dev/null", 0) == "anti-flicker unchanged, frame rate unchanged" and V.prepare_camera(None) == "no camera"
+    assert [V.mains_hz(x) for x in ("60", "60Hz", " 50 ", "", "0", "55", "sixty")] == [60, 60, 50, 0, 0, 0, 0]
+    assert V.VIDIOC_S_CTRL == 0xC008561C and V.CID_POWER_LINE_FREQUENCY == 9963800 and V.CID_EXPOSURE_AUTO_PRIORITY == 0x9A0903
+
+
 def test_roll_unwrap():
     """rolling past 180 deg must not flip the gripper the other way"""
     a = T.ArmTeleop("right", 1.0); a.set_from([0, -40, 40, 60, 0], 4)
