@@ -1,0 +1,13 @@
+# systemd user unit (copy to ~/.config/systemd/user/, then: systemctl --user daemon-reload; systemctl --user start xle-vr)
+# Stop it with `systemctl --user stop xle-vr`: the arms slide back and fold home before torque goes off.
+[Unit]
+Description=XLeRobot Meta Quest VR teleop
+
+[Service]
+# point these at your Python environment and your checkout
+ExecStart=%h/lerobot/.venv/bin/python -u %h/xle-vr-teleop/xle_vr_teleop.py
+# Environment=XLE_CAL_DIR=%h/xle-vr-teleop/calibration
+# Environment=XLE_VR_SESSIONS=%h/xle_vr_sessions
+KillSignal=SIGTERM
+# homing can take up to 30 s per arm, plus the head and the web cleanup
+TimeoutStopSec=90

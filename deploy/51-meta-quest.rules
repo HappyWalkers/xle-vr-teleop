@@ -1,0 +1,2 @@
+# Meta Quest (vendor 2833): let the logged-in user use adb with the headset in every USB mode (added 2026-12-20 for the XLeRobot VR teleop)
+SUBSYSTEM=="usb", ATTR{idVendor}=="2833", MODE="0660", GROUP="plugdev", TAG+="uaccess"

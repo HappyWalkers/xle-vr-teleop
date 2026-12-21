@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>XLeRobot VR teleop</title>
+<style>
+ body { background:#111; color:#ddd; font-family:sans-serif; margin:12px; }
+ button { font-size:22px; padding:12px 28px; margin:6px 0; }
+ #status { font-family:monospace; white-space:pre-wrap; margin:8px 0; }
+ #prev { display:flex; gap:6px; } #prev img { height:427px; background:#222; }
+ p { max-width:760px; line-height:1.4; }
+</style>
+</head>
+<body>
+<h2>XLeRobot VR teleop</h2>
+<button id="enter" disabled>Enter VR</button>
+<div id="status">connecting...</div>
+<div id="prev"><img id="pl"><img id="pr"></div>
+<p>In VR you see the robot's two head cameras (left eye = left camera). Turn and nod your head to turn the robot's head.
+The picture stays where the robot was looking, so turning your head feels immediate; the new view fills in as the robot head follows.
+Hold a controller's <b>grip</b> button to move that arm (release, move your hand back, grip again to go further);
+tilt and twist the controller to tilt and turn the gripper. Pull the <b>trigger</b> to close that gripper.
+Hold <b>A</b> (right) or <b>X</b> (left) to send that arm back to its start pose. Press the <b>right thumbstick</b> to re-centre the head.
+Take the headset off or close the page and the robot holds still.
+The two wrist cameras appear as small screens in the lower corners (left wrist lower-left, right wrist lower-right);
+<b>Y</b> hides or shows the left one, <b>B</b> the right one. While an arm is still catching up with your hand, that controller <b>buzzes</b>: keep holding the grip until it stops
+(releasing the grip stops the arm where it is). The <b>left thumbstick</b> moves them up / down (forward / back)
+and makes them smaller / bigger (left / right).
+In VR the background shows the state: grey = idle, green = an arm is moving, orange = out of reach, red = an arm stopped
+because it pushed too hard (press its grip again to take it back).</p>
+<script>
+"use strict";
+const statusEl = document.getElementById("status"), enterBtn = document.getElementById("enter");
+let level = "idle", lag = { left: 0, right: 0 }, lastBuzz = { left: 0, right: 0 };
+const BG = { idle: [0.05, 0.05, 0.05], move: [0.0, 0.18, 0.05], warn: [0.35, 0.2, 0.0], bad: [0.45, 0.0, 0.0] };
+let ws = null, cfg = null, prevRS = false, resetReq = false;
+// frames: a "frame" text message (seq + the camera direction when it was taken) comes before the two JPEGs of that seq
+const metas = new Map(), pend = new Map();
+let shown = { L: null, R: null }, shownMeta = null, shownSeq = null, dirty = false, urls = { L: null, R: null };
+// wrist cameras (tags l / r): small screens in the lower corners of the view, shown or hidden with Y (left) and B (right)
+const wristBm = { l: null, r: null }, wristDirty = { l: false, r: false }, wristShow = { l: true, r: true }, wristSeq = { l: -1, r: -1 };
+let prevToggle = { l: false, r: false };
+
+function commit(seq) {                      // both eyes of `seq` decoded: show them together, drop anything older
+  const p = pend.get(seq);
+  for (const k of ["L", "R"]) { if (shown[k]) shown[k].close(); shown[k] = p[k]; }
+  shownMeta = metas.get(seq) || null; dirty = true;
+  for (const s of [...pend.keys()]) if (s <= seq) { if (s !== seq) for (const k of ["L", "R"]) if (pend.get(s)[k]) pend.get(s)[k].close(); pend.delete(s); }
+  for (const s of [...metas.keys()]) if (s <= seq) metas.delete(s);
+}
+
+function connect() {
+  ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws");
+  ws.binaryType = "arraybuffer";
+  ws.onopen = () => { statusEl.textContent = "connected"; lag = { left: 0, right: 0 }; };
+  ws.onclose = () => { statusEl.textContent = "disconnected - retrying"; lag = { left: 0, right: 0 }; level = "idle"; setTimeout(connect, 1000); };
+  ws.onmessage = async (ev) => {
+    if (typeof ev.data === "string") {
+      const m = JSON.parse(ev.data);
+      if (m.type === "config") {           // a new connection (maybe a restarted server whose seq starts again at 1): forget old frames
+        for (const f of pend.values()) for (const k of ["L", "R"]) if (f[k]) f[k].close();
+        pend.clear(); metas.clear(); shownSeq = null; wristSeq.l = wristSeq.r = -1;
+        cfg = m; enterBtn.disabled = !navigator.xr; if (!navigator.xr) statusEl.textContent = "this browser has no WebXR"; if (gl) buildQuads(); }
+      else if (m.type === "frame") { if (xrSession) metas.set(m.seq, m); }   // outside VR nothing would ever consume them
+      else if (m.type === "status") { level = m.level || "idle"; lag = m.lag || { left: 0, right: 0 }; if (!xrSession) statusEl.textContent = m.text; }
+      return;
+    }
+    const tag = String.fromCharCode(new Uint8Array(ev.data, 0, 1)[0]);
+    const seq = new DataView(ev.data).getUint32(1, true);
+    const blob = new Blob([new Uint8Array(ev.data, 5)], { type: "image/jpeg" });
+    if (tag === "l" || tag === "r") {         // wrist camera: newest decoded frame wins (a restarted server restarts seq: accept smaller)
+      if (!xrSession) return;
+      let bm;
+      try { bm = await createImageBitmap(blob); } catch (e) { return; }
+      if (seq < wristSeq[tag] && wristSeq[tag] - seq < 1000) { bm.close(); return; }
+      wristSeq[tag] = seq; if (wristBm[tag]) wristBm[tag].close(); wristBm[tag] = bm; wristDirty[tag] = true;
+      return;
+    }
+    if (xrSession) {
+      let bm;
+      try { bm = await createImageBitmap(blob); } catch (e) { return; }
+      if (!pend.has(seq)) { if (shownSeq !== null && seq <= shownSeq) { bm.close(); return; } pend.set(seq, {}); }
+      pend.get(seq)[tag] = bm;
+      if (pend.get(seq).L && pend.get(seq).R) { shownSeq = seq; commit(seq); }
+    } else {
+      if (urls[tag]) URL.revokeObjectURL(urls[tag]);
+      urls[tag] = URL.createObjectURL(blob); document.getElementById(tag === "L" ? "pl" : "pr").src = urls[tag];
+    }
+  };
+}
+connect();
+
+// ---------- small quaternion / matrix helpers (column-major for WebGL) ----------
+function qmul(a, b) {
+  return [a[3]*b[0] + a[0]*b[3] + a[1]*b[2] - a[2]*b[1], a[3]*b[1] - a[0]*b[2] + a[1]*b[3] + a[2]*b[0],
+          a[3]*b[2] + a[0]*b[1] - a[1]*b[0] + a[2]*b[3], a[3]*b[3] - a[0]*b[0] - a[1]*b[1] - a[2]*b[2]];
+}
+function qmat(q) {
+  const [x, y, z, w] = q;
+  return new Float32Array([1 - 2*(y*y + z*z), 2*(x*y + z*w), 2*(x*z - y*w), 0,
+                           2*(x*y - z*w), 1 - 2*(x*x + z*z), 2*(y*z + x*w), 0,
+                           2*(x*z + y*w), 2*(y*z - x*w), 1 - 2*(x*x + y*y), 0,  0, 0, 0, 1]);
+}
+const IDENT = new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
+function dirQuat(yawDeg, pitchDeg) {       // the camera direction: turn left by yaw (about +y), then up by pitch (about +x)
+  const y = yawDeg * Math.PI / 360, p = pitchDeg * Math.PI / 360;
+  return qmul([0, Math.sin(y), 0, Math.cos(y)], [Math.sin(p), 0, 0, Math.cos(p)]);
+}
+
+// ---------- WebXR + WebGL: one textured quad per eye ----------
+let xrSession = null, gl = null, refSpace = null, prog = null, bufs = [null, null], tex = { L: null, R: null, l: null, r: null }, lastSend = 0;
+let wristBuf = { l: null, r: null };
+// wrist screen placement, adjustable with the LEFT thumbstick (forward/back = up/down, left/right = smaller/bigger), remembered
+let wristGeo = { cy: -14, scale: 1.0 };
+try { const g = JSON.parse(localStorage.getItem("wristGeo") || "null"); if (g && isFinite(g.cy) && isFinite(g.scale)) wristGeo = g; } catch (e) {}
+let wristGeoSaved = 0, lastFrameT = null;
+function buildWrist() {
+  // wrist screens in the head's frame, 0.55 m away (nearer than most of the scene), centred 22 deg left / right and wristGeo.cy
+  // deg vertically, 26 x 19.5 deg (4:3) times wristGeo.scale
+  const D = 0.55, rad = Math.PI / 180, w = 13 * wristGeo.scale, h = 9.75 * wristGeo.scale, cy = wristGeo.cy;
+  for (const [k, cx] of [["l", -(9 + w)], ["r", 9 + w]]) {
+    const x0 = D * Math.tan((cx - w) * rad), x1 = D * Math.tan((cx + w) * rad), y0 = D * Math.tan((cy - h) * rad), y1 = D * Math.tan((cy + h) * rad);
+    if (!wristBuf[k]) wristBuf[k] = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, wristBuf[k]);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([x0, y0, -D, 0, 1,  x1, y0, -D, 1, 1,  x0, y1, -D, 0, 0,  x1, y1, -D, 1, 0]), gl.STATIC_DRAW);
+  }
+}
+function mul4(a, b) {                       // column-major 4x4 product a * b
+  const o = new Float32Array(16);
+  for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) { let v = 0; for (let k = 0; k < 4; k++) v += a[k * 4 + r] * b[c * 4 + k]; o[c * 4 + r] = v; }
+  return o;
+}
+const VS = `attribute vec3 pos; attribute vec2 uv; uniform mat4 proj; uniform mat4 rot; varying vec2 vuv;
+            void main(){ vuv = uv; gl_Position = proj * rot * vec4(pos, 1.0); }`;
+const FS = `precision mediump float; varying vec2 vuv; uniform sampler2D img; void main(){ gl_FragColor = texture2D(img, vuv); }`;
+
+function buildQuads() {
+  // each eye's quad is 1 m ahead and spans exactly that camera picture's angles (the server's tangents), so things keep their
+  // real angular size; with rotation-only view matrices it sits "at infinity", so the depth comes from the two cameras alone
+  for (let i = 0; i < 2; i++) {
+    const t = cfg.tan[i];
+    const v = new Float32Array([t.l, t.b, -1, 0, 1,  t.r, t.b, -1, 1, 1,  t.l, t.t, -1, 0, 0,  t.r, t.t, -1, 1, 0]);
+    if (!bufs[i]) bufs[i] = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, bufs[i]); gl.bufferData(gl.ARRAY_BUFFER, v, gl.STATIC_DRAW);
+  }
+}
+
+function initGL() {
+  const sh = (t, s) => { const o = gl.createShader(t); gl.shaderSource(o, s); gl.compileShader(o); return o; };
+  prog = gl.createProgram(); gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS)); gl.linkProgram(prog);
+  buildQuads();
+  buildWrist();
+  for (const k of ["L", "R", "l", "r"]) {
+    tex[k] = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, tex[k]);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([40, 40, 40, 255]));
+  }
+}
+
+enterBtn.onclick = async () => {
+  if (xrSession) { xrSession.end(); return; }
+  xrSession = await navigator.xr.requestSession("immersive-vr", { requiredFeatures: ["local"] });
+  const canvas = document.createElement("canvas");
+  gl = canvas.getContext("webgl", { xrCompatible: true });
+  await gl.makeXRCompatible();
+  xrSession.updateRenderState({ baseLayer: new XRWebGLLayer(xrSession, gl) });
+  refSpace = await xrSession.requestReferenceSpace("local");
+  refSpace.addEventListener("reset", () => { resetReq = true; });   // Quest recenter: the frame jumps; the server re-references
+  initGL();
+  xrSession.addEventListener("end", () => { xrSession = null; enterBtn.textContent = "Enter VR"; });
+  enterBtn.textContent = "Exit VR";
+  xrSession.requestAnimationFrame(onFrame);
+};
+
+function ctrl(src, frame) {
+  if (!src.gripSpace || !src.gamepad) return null;
+  const p = frame.getPose(src.gripSpace, refSpace); if (!p || p.emulatedPosition) return null;   // lost tracking = let go
+  const t = p.transform, b = src.gamepad.buttons;
+  const ray = src.targetRaySpace ? frame.getPose(src.targetRaySpace, refSpace) : null;   // where it points (for twist / pitch)
+  const rq = ray && !ray.emulatedPosition ? [ray.transform.orientation.x, ray.transform.orientation.y, ray.transform.orientation.z, ray.transform.orientation.w] : null;
+  return { p: [t.position.x, t.position.y, t.position.z], q: [t.orientation.x, t.orientation.y, t.orientation.z, t.orientation.w], rq: rq,
+           trigger: b[0] ? b[0].value : 0, grip: b[1] ? b[1].value : 0, buttons: b.map(x => x.pressed), axes: Array.from(src.gamepad.axes) };
+}
+
+function onFrame(time, frame) {
+  const s = frame.session; s.requestAnimationFrame(onFrame);
+  const pose = frame.getViewerPose(refSpace);
+  const layer = s.renderState.baseLayer;
+  gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
+  const bg = BG[level] || BG.idle; gl.clearColor(bg[0], bg[1], bg[2], 1);   // the background around the camera view shows the state
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  if (dirty) {
+    for (const k of ["L", "R"]) { gl.bindTexture(gl.TEXTURE_2D, tex[k]); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, shown[k]); }
+    dirty = false;
+  }
+  for (const k of ["l", "r"]) if (wristDirty[k] && wristBm[k]) {
+    gl.bindTexture(gl.TEXTURE_2D, tex[k]); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, wristBm[k]); wristDirty[k] = false;
+  }
+  for (const src of s.inputSources) {         // haptics: while a gripped arm is still catching up with the hand, that controller buzzes
+    const side = src.handedness;              // (stronger the further behind); hold the grip until it stops
+    if ((side !== "left" && side !== "right") || !src.gamepad) continue;
+    const gripped = src.gamepad.buttons[1] && src.gamepad.buttons[1].value > 0.5, behind = lag[side] || 0;
+    if (gripped && behind > 1.5 && time - lastBuzz[side] > 45) {
+      lastBuzz[side] = time;
+      const amp = Math.min(0.6, 0.12 + behind / 25);
+      try {
+        const act = src.gamepad.hapticActuators && src.gamepad.hapticActuators[0];
+        if (act && act.pulse) act.pulse(amp, 60).catch(() => {});
+        else if (src.gamepad.vibrationActuator) src.gamepad.vibrationActuator.playEffect("dual-rumble", { duration: 60, strongMagnitude: amp, weakMagnitude: amp }).catch(() => {});
+      } catch (e) {}
+    }
+  }
+  for (const src of s.inputSources) {         // Y (left) / B (right) show or hide that wrist screen
+    const k = src.handedness === "left" ? "l" : src.handedness === "right" ? "r" : null;
+    if (!k || !src.gamepad) continue;
+    const pressed = !!(src.gamepad.buttons[5] && src.gamepad.buttons[5].pressed);
+    if (pressed && !prevToggle[k]) wristShow[k] = !wristShow[k];
+    prevToggle[k] = pressed;
+    if (k === "l" && src.gamepad.axes.length >= 4 && lastFrameT !== null) {   // left thumbstick moves / resizes the wrist screens
+      const dt = Math.min(0.1, (time - lastFrameT) / 1000), ax = src.gamepad.axes[2], ay = src.gamepad.axes[3];
+      if (Math.abs(ax) > 0.25 || Math.abs(ay) > 0.25) {
+        if (Math.abs(ay) > 0.25) wristGeo.cy = Math.max(-40, Math.min(15, wristGeo.cy - ay * 25 * dt));   // stick forward = up
+        if (Math.abs(ax) > 0.25) wristGeo.scale = Math.max(0.5, Math.min(1.8, wristGeo.scale * (1 + ax * 0.8 * dt)));
+        buildWrist();
+        if (time - wristGeoSaved > 500) { wristGeoSaved = time; try { localStorage.setItem("wristGeo", JSON.stringify(wristGeo)); } catch (e) {} }
+      }
+    }
+  }
+  lastFrameT = time;
+  if (pose) {
+    gl.useProgram(prog);
+    const lp = gl.getAttribLocation(prog, "pos"), lu = gl.getAttribLocation(prog, "uv");
+    const uProj = gl.getUniformLocation(prog, "proj"), uRot = gl.getUniformLocation(prog, "rot");
+    const world = shownMeta && typeof shownMeta.yaw === "number";
+    const qDir = world ? dirQuat(shownMeta.yaw, shownMeta.pitch) : null;
+    for (const view of pose.views) {
+      const i = view.eye === "right" ? 1 : 0;
+      const vp = layer.getViewport(view); gl.viewport(vp.x, vp.y, vp.width, vp.height);
+      gl.bindBuffer(gl.ARRAY_BUFFER, bufs[i]);
+      gl.enableVertexAttribArray(lp); gl.vertexAttribPointer(lp, 3, gl.FLOAT, false, 20, 0);
+      gl.enableVertexAttribArray(lu); gl.vertexAttribPointer(lu, 2, gl.FLOAT, false, 20, 12);
+      gl.uniformMatrix4fv(uProj, false, view.projectionMatrix);
+      if (world) {                           // pinned in the world where the robot camera pointed when the frame was taken
+        const o = view.transform.orientation;
+        gl.uniformMatrix4fv(uRot, false, qmat(qmul([-o.x, -o.y, -o.z, o.w], qDir)));
+      } else {
+        gl.uniformMatrix4fv(uRot, false, IDENT);   // no head reference yet: locked to the head
+      }
+      gl.bindTexture(gl.TEXTURE_2D, tex[i ? "R" : "L"]);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      // wrist screens: fixed in the head's frame, drawn with each eye's full view so they have proper stereo depth
+      const headToEye = mul4(view.transform.inverse.matrix, pose.transform.matrix);
+      for (const k of ["l", "r"]) {
+        if (!wristShow[k] || !wristBm[k] || !(cfg && cfg.wrist && cfg.wrist[k === "l" ? 0 : 1])) continue;
+        gl.bindBuffer(gl.ARRAY_BUFFER, wristBuf[k]);
+        gl.vertexAttribPointer(lp, 3, gl.FLOAT, false, 20, 0); gl.vertexAttribPointer(lu, 2, gl.FLOAT, false, 20, 12);
+        gl.uniformMatrix4fv(uRot, false, headToEye);
+        gl.bindTexture(gl.TEXTURE_2D, tex[k]);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      }
+    }
+    // pose uplink, at most 60 per second
+    if (ws && ws.readyState === 1 && time - lastSend > 16) {
+      lastSend = time;
+      const m = { type: "pose", t: time, head: { p: [pose.transform.position.x, pose.transform.position.y, pose.transform.position.z],
+                  q: [pose.transform.orientation.x, pose.transform.orientation.y, pose.transform.orientation.z, pose.transform.orientation.w] } };
+      for (const src of s.inputSources) if (src.handedness === "left" || src.handedness === "right") m[src.handedness] = ctrl(src, frame);
+      const rs = !!(m.right && m.right.buttons[3]);
+      if (rs && !prevRS) m.recenter = true;
+      prevRS = rs;
+      if (resetReq) { m.reset = true; resetReq = false; }
+      ws.send(JSON.stringify(m));
+    }
+  }
+}
+</script>
+</body>
+</html>
