@@ -109,23 +109,23 @@ def q_mul(a, b):
                      aw * bz + ax * by - ay * bx + az * bw, aw * bw - ax * bx - ay * by - az * bz])
 
 
-def controller_twist_pitch(q0, q1):
-    """The controller's rotation from q0 to q1 in ITS OWN frame (x = palm side, -z = where it points), split into a twist about its
-    pointing axis and a pitch about its x axis (swing-twist decomposition, as vr-teleop-kit maps the controller's full rotation).
-    Unlike the old world roll (asin of the right vector's height), the twist does not vanish when the controller points down.
-    Returns degrees (twist + = counter-clockwise seen from behind, pitch + = tip up)."""
-    q0 = np.asarray(q0, float); q1 = np.asarray(q1, float)
-    rel = q_mul(np.array([-q0[0], -q0[1], -q0[2], q0[3]]), q1)            # q0^-1 q1: rotation in the controller's frame
-    if rel[3] < 0:
-        rel = -rel
-    tw = np.array([0.0, 0.0, rel[2], rel[3]]); n = np.linalg.norm(tw)
-    tw = tw / n if n > 1e-9 else np.array([0, 0, 0, 1.0])
-    twist = math.degrees(2 * math.atan2(tw[2], tw[3]))
-    sw = q_mul(rel, np.array([-tw[0], -tw[1], -tw[2], tw[3]]))            # what is left after the twist
-    if sw[3] < 0:
-        sw = -sw
-    pitch = math.degrees(2 * math.atan2(sw[0], sw[3]))
-    return twist, pitch
+def controller_tilt_roll(q):
+    """Where the controller points, read against the vertical: tilt = height angle of its pointing axis (-z; + = up) and roll = its
+    turn about that axis from the upright position (+ = counter-clockwise seen from behind), degrees, plus whether it points within
+    about 14 deg of straight up or down (the roll is undefined there). Turning the hand left or right changes neither.
+    (The earlier swing-twist split in the controller's own frame read a turn to the side as tilt and twist: on 12-20 a 50-100 deg
+    turn to the left while tilting up 20-40 deg read as 20-70 deg DOWN, so the gripper bent straight down and the reach shrank.)"""
+    f = q_rot(q, (0, 0, -1)); r = q_rot(q, (1, 0, 0)); u = q_rot(q, (0, 1, 0))
+    tilt = math.degrees(math.asin(max(-1.0, min(1.0, f[1]))))
+    roll = math.degrees(math.atan2(r[1], u[1]))          # exact for any tilt short of vertical: r.y = sin(roll)cos(tilt), u.y = cos(roll)cos(tilt)
+    return tilt, roll, abs(f[1]) > 0.97
+
+
+def own_axis_turn(q0, q1):
+    """the turn (degrees, + = counter-clockwise seen from behind) about the controller's own pointing axis between two nearby
+    orientations: the roll increment used within ~14 deg of straight up/down, where the roll against the vertical is undefined"""
+    d = q_mul(np.array([-q0[0], -q0[1], -q0[2], q0[3]]), np.asarray(q1, float))    # q0^-1 q1, in the controller's own frame
+    return math.degrees(2 * math.atan2(d[2], d[3])) if d[3] >= 0 else math.degrees(2 * math.atan2(-d[2], -d[3]))
 
 
 def yaw_pitch_roll(q):
@@ -525,7 +525,7 @@ class ArmTeleop:
         self.engaged = False; self.frozen = False; self.grip_armed = False; self.hot = {n: 0 for n in NAMES[:5]}
         self.homing = None; self.reach = "ok"; self.tip_cmd = None; self.pitch_cmd = None; self.x4 = None
         self.lag_cm = 0.0                           # lag: how far (cm) the commanded jaw tip is behind the hand's goal
-        self.floor_hit = False; self.twist_prev = 0.0; self.twist_acc = 0.0; self.dbg_t = 0.0
+        self.floor_hit = False; self.roll_prev = 0.0; self.roll_acc = 0.0; self.roll_q = None; self.dbg_t = 0.0
         sh = lambda e: np.linalg.norm(self.kin.fk([0, 0, e, 0, -90])[3][3] - self.kin.fk([0, 0, e, 0, -90])[3][1])
         straight = max(np.arange(self.kin.lo[2], self.kin.hi[2], 0.5), key=sh)   # elbow angle of the straight arm (right -80, left -72.5)
         self.elbow_lo = float(straight) + 6.0      # teleop IK stays on the normal bending side: past straight the reach-edge solve
@@ -626,8 +626,9 @@ class ArmTeleop:
             anchor = self.point(self.u, "anchor")
             src = "rq" if c.get("rq") is not None else "q"                              # the orientation source is fixed for the whole grip
             self.last_rot = np.array(c[src], float)
-            self.ref = dict(p=self.hand_point(c), q=self.last_rot.copy(), src=src, anchor=anchor, pitch=self.pitch_of(self.u), roll=self.u[4])
-            self.twist_prev = 0.0; self.twist_acc = 0.0; self.dbg_t = 0.0
+            tilt0, self.roll_prev, _ = controller_tilt_roll(self.last_rot)
+            self.ref = dict(p=self.hand_point(c), src=src, anchor=anchor, pitch=self.pitch_of(self.u), roll=self.u[4], tilt=tilt0)
+            self.roll_acc = 0.0; self.roll_q = self.last_rot.copy(); self.dbg_t = 0.0
             self.grip_elbow_lo = min(self.elbow_lo, float(self.u[2]))       # an arm already past it keeps its side (no jump, no
                                                                              # reconfiguring by itself); the bound tightens as it bends
             self.tip_cmd = anchor.copy(); self.pitch_cmd = self.ref["pitch"]; self.x4 = self.u[:4].copy()
@@ -646,9 +647,13 @@ class ArmTeleop:
         rxy = math.hypot(anchor[0], anchor[1])                               # the real shoulder stalls far out (05/561)
         if rxy > ANCHOR_REACH:
             anchor[:2] *= ANCHOR_REACH / rxy
-        raw, swing_pitch = controller_twist_pitch(self.ref["q"], self.rot_quat(c))   # the controller's OWN rotation since the grip
-        self.twist_acc += (raw - self.twist_prev + 180.0) % 360.0 - 180.0      # unwrapped tick to tick: no flip at +-180 deg
-        self.twist_prev = raw; twist = self.twist_acc
+        rq = self.rot_quat(c)
+        tilt, hand_roll, vertical = controller_tilt_roll(rq)                 # read against the vertical: turning left/right adds nothing
+        if vertical:                                                         # near straight up/down that roll is undefined: add the
+            self.roll_acc += own_axis_turn(self.roll_q, rq)                  # tick's turn about the controller's own axis instead
+        else:
+            self.roll_acc += (hand_roll - self.roll_prev + 180.0) % 360.0 - 180.0   # unwrapped tick to tick: no flip at +-180 deg
+        self.roll_prev = hand_roll; self.roll_q = rq.copy(); twist = self.roll_acc; swing_pitch = tilt - self.ref["tilt"]
         hi_p, lo_p = max(20.0, self.ref["pitch"]), min(-90.0, self.ref["pitch"])   # the gripper points at most straight down / 20 up,
         pitch = min(hi_p, max(lo_p, self.ref["pitch"] + swing_pitch))        # or as far as it already did at the grip (no move at grip)
         roll = min(ROLL_RANGE[1], max(ROLL_RANGE[0], self.ref["roll"] + ROLL_GAIN * twist))   # + : same turn as the hand (FK check)
@@ -657,9 +662,9 @@ class ArmTeleop:
         if self.floor_hit:                                                  # held up by the table floor: only sideways lag counts
             gap[2] = 0.0
         self.lag_cm = float(np.linalg.norm(gap) * 100)                       # hand goal vs the commanded arm (haptics)
-        if now - self.dbg_t > 1.0:                                           # to check the twist axis on the headset (review 05/581)
+        if now - self.dbg_t > 1.0:                                           # to check the hand reading on the headset (review 05/581)
             self.dbg_t = now
-            print(f"{self.side}: twist {twist:+.0f} pitch {swing_pitch:+.0f} -> roll {roll:+.0f} gripper pitch {pitch:+.0f} "
+            print(f"{self.side}: hand roll {twist:+.0f} tilt {swing_pitch:+.0f} -> roll {roll:+.0f} gripper pitch {pitch:+.0f} "
                   f"lag {self.lag_cm:.1f} cm {self.reach}{' floor' if self.floor_hit else ''}", flush=True)
 
     @staticmethod
@@ -669,7 +674,7 @@ class ArmTeleop:
         return np.array(c["p"], float) + q_rot(c["q"], (0.0, 0.0, 0.05))
 
     def rot_quat(self, c):
-        """twist and pitch are read from the target ray (where the controller points, close to the forearm axis); the grip's -Z runs
+        """tilt and roll are read from the target ray (where the controller points, close to the forearm axis); the grip's -Z runs
         along the angled handle. The source chosen at the grip (ray, or the grip orientation if the page sent no ray) is used for the
         whole grip; a tick without it reuses the last reading (mixing the two would read their fixed angle as a pitch)."""
         v = c.get(self.ref["src"])

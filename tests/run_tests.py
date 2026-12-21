@@ -42,18 +42,50 @@ def test_startup_imports():
     assert callable(port_for) and callable(other_users)
 
 
-def test_twist_reads_own_axis():
-    """a twist about the controller's own pointing axis reads in full also when it points down (the old world roll read 30 as 5)"""
-    for start in (0, -80):
+def test_tilt_and_roll_read_the_hand():
+    """a roll about the pointing axis reads as roll only, a tilt as tilt only, also with the controller pointing well down"""
+    for start in (0, -40, -70):
         q0 = qa((1, 0, 0), start)
-        tw, pi = T.controller_twist_pitch(q0, T.q_mul(np.array(q0), np.array(qa((0, 0, 1), 30))))
-        assert abs(tw - 30) < 0.5 and abs(pi) < 0.5, (start, tw, pi)
-        tw, pi = T.controller_twist_pitch(q0, T.q_mul(np.array(q0), np.array(qa((1, 0, 0), 20))))
-        assert abs(tw) < 0.5 and abs(pi - 20) < 0.5, (start, tw, pi)
+        t0, r0, _ = T.controller_tilt_roll(q0)
+        t1, r1, _ = T.controller_tilt_roll(T.q_mul(np.array(q0), np.array(qa((0, 0, 1), 30))))
+        assert abs(t1 - t0) < 0.5 and abs(r1 - r0 - 30) < 0.5, (start, t1 - t0, r1 - r0)
+        t1, r1, _ = T.controller_tilt_roll(T.q_mul(np.array(q0), np.array(qa((1, 0, 0), 20))))
+        assert abs(t1 - t0 - 20) < 0.5 and abs(r1 - r0) < 0.5, (start, t1 - t0, r1 - r0)
 
 
-def test_twist_unwrap():
-    """twisting past 180 deg must not flip the gripper the other way"""
+def test_turning_left_right_changes_neither():
+    """12-20 bug: a rolled, tilted controller turned 90 deg to the side read as tilting down; now a turn changes nothing, and a turn
+    plus a 30 deg tilt UP raises the gripper"""
+    for roll in (-40, 0, 40):
+        q0 = T.q_mul(np.array(qa((1, 0, 0), -27)), np.array(qa((0, 0, 1), roll)))
+        for yaw in (-90, 45, 90):
+            q1 = T.q_mul(np.array(qa((0, 1, 0), yaw)), q0)
+            a0, b0, _ = T.controller_tilt_roll(q0); a1, b1, _ = T.controller_tilt_roll(q1)
+            assert abs(a1 - a0) < 0.5 and abs(b1 - b0) < 0.5, (roll, yaw, a1 - a0, b1 - b0)
+    a = T.ArmTeleop("right", 1.0); a.set_from([-30, 20, 0, 80, -90], 4)
+    q0 = T.q_mul(np.array(qa((1, 0, 0), -27)), np.array(qa((0, 0, 1), -30)))
+    a.update(ctrl([0.2, 1.0, -0.3], list(q0)), 0.0); p0 = a.pitch_of(a.u)
+    for k in range(1, 121):
+        f = min(1.0, k / 60)
+        q = T.q_mul(np.array(qa((0, 1, 0), 80 * f)), T.q_mul(np.array(qa((1, 0, 0), -27 + 30 * f)), np.array(qa((0, 0, 1), -30))))
+        a.update(ctrl([0.2, 1.0, -0.3], list(q)), k / 30)
+    assert a.pitch_of(a.u) > p0 + 20, (p0, a.pitch_of(a.u))
+    assert abs(a.u[4] - (-90)) < 3, a.u[4]
+
+
+def test_roll_near_vertical():
+    """pointing (nearly) straight down, a roll about the controller's own axis still turns the gripper (review: the band froze it)"""
+    for start in (-80, -88):
+        a = T.ArmTeleop("left", 1.0); a.set_from([0, -40, 40, 60, -90], 4); base = qa((1, 0, 0), start)
+        for k in range(61):
+            a.update(ctrl([0.2, 1.0, -0.3], list(T.q_mul(np.array(base), np.array(qa((0, 0, 1), 40 * k / 60))))), k / 30)
+        for k in range(61, 121):
+            a.update(ctrl([0.2, 1.0, -0.3], list(T.q_mul(np.array(base), np.array(qa((0, 0, 1), 40))))), k / 30)
+        assert abs(a.u[4] - (-90 + T.ROLL_GAIN * 40)) < 2, (start, a.u[4])
+
+
+def test_roll_unwrap():
+    """rolling past 180 deg must not flip the gripper the other way"""
     a = T.ArmTeleop("right", 1.0); a.set_from([0, -40, 40, 60, 0], 4)
     base = qa((1, 0, 0), -70); rolls = []
     for k in range(120):

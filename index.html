@@ -178,7 +178,7 @@ function ctrl(src, frame) {
   if (!src.gripSpace || !src.gamepad) return null;
   const p = frame.getPose(src.gripSpace, refSpace); if (!p || p.emulatedPosition) return null;   // lost tracking = let go
   const t = p.transform, b = src.gamepad.buttons;
-  const ray = src.targetRaySpace ? frame.getPose(src.targetRaySpace, refSpace) : null;   // where it points (for twist / pitch)
+  const ray = src.targetRaySpace ? frame.getPose(src.targetRaySpace, refSpace) : null;   // where it points (for tilt / roll)
   const rq = ray && !ray.emulatedPosition ? [ray.transform.orientation.x, ray.transform.orientation.y, ray.transform.orientation.z, ray.transform.orientation.w] : null;
   return { p: [t.position.x, t.position.y, t.position.z], q: [t.orientation.x, t.orientation.y, t.orientation.z, t.orientation.w], rq: rq,
            trigger: b[0] ? b[0].value : 0, grip: b[1] ? b[1].value : 0, buttons: b.map(x => x.pressed), axes: Array.from(src.gamepad.axes) };

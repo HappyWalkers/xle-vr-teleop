@@ -80,7 +80,7 @@ The server accepts control and recording requests only from its own page (or fro
 python tests/run_tests.py
 ```
 
-These test the twist reading and its unwrapping, pushing past the reach (the jaws stay above the table, and the arm returns), gripping with a still hand, the head's home mapping, wrist-camera reconnects and back-off, and the recorder.
+These test the tilt and roll reading (turning left or right changes neither, roll near vertical), roll unwrapping, pushing past the reach (the jaws stay above the table, and the arm returns), gripping with a still hand, the head's home mapping, wrist-camera reconnects and back-off, and the recorder.
 
 ## Credits
 
