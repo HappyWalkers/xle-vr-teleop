@@ -455,6 +455,69 @@ class Recorder:
         self.stop = True; self.thread.join(timeout=3); self.f.close()
 
 
+class DemoRecorder:
+    """Full-rate recording of the robot's cameras for a demo video, switched on and off over HTTP (POST /record/start?dir=...,
+    POST /record/stop; see tools/record_demo.sh). Every new frame the server already has is appended, as received (no re-encoding),
+    to one MJPEG file per stream - head_left, head_right (the straightened per-eye views shown in VR) and wrist_left, wrist_right -
+    with a CSV of the wall-clock time per frame (capture time for the head, arrival time for the wrists) for syncing. Stops by itself
+    when the disk has under 10 GB free."""
+    STREAMS = ("head_left", "head_right", "wrist_left", "wrist_right")
+
+    def __init__(self, video, wrist):
+        self.video, self.wrist = video, wrist; self.thread = None; self.stop_flag = False; self.dir = None; self.counts = {}
+
+    def start(self, out_dir):
+        if self.thread is not None and self.thread.is_alive():
+            return f"already recording to {self.dir}" if not self.stop_flag else "still stopping the last recording, try again"
+        try:                                                  # open here, so a failure is reported instead of "recording"
+            d = Path(out_dir).expanduser(); d.mkdir(parents=True, exist_ok=True)
+            files = {s: open(d / f"{s}.mjpeg", "wb") for s in self.STREAMS}    # "w": a reused folder starts fresh (frame
+            stamps = {s: open(d / f"{s}.csv", "w") for s in self.STREAMS}      # indices stay in sync with the CSV)
+        except OSError as e:
+            return f"cannot record to {out_dir}: {e}"
+        self.dir = d; self.stop_flag = False; self.counts = {s: 0 for s in self.STREAMS}
+        self.thread = threading.Thread(target=self.loop, args=(files, stamps), daemon=True); self.thread.start()
+        print(f"demo recording -> {self.dir}", flush=True)
+        return f"recording to {self.dir}"
+
+    def stop(self):
+        if self.thread is None or (not self.thread.is_alive() and self.stop_flag):
+            return "not recording"
+        self.stop_flag = True; self.thread.join(timeout=5)
+        if self.thread.is_alive():                            # a stalled write: keep the reference, so no second writer starts
+            return "stopping (a write is stalled); try again"
+        print(f"demo recording stopped: {self.counts}", flush=True)
+        return f"stopped; frames {self.counts}"
+
+    def loop(self, files, stamps):
+        for f in stamps.values():
+            f.write("frame,t\n")
+        last_v = last_w = -1; check_t = 0.0
+        try:
+            while not self.stop_flag:
+                v = self.video.latest
+                if v is not None and v[0] != last_v:                  # (seq, capture time, [left jpeg, right jpeg])
+                    last_v = v[0]
+                    for s, j in zip(("head_left", "head_right"), v[2]):
+                        files[s].write(j); stamps[s].write(f"{self.counts[s]},{v[1]:.4f}\n"); self.counts[s] += 1
+                w = self.wrist.latest if self.wrist else None
+                if w is not None and w[0] != last_w:                  # (seq, [left jpeg or None, right jpeg or None])
+                    last_w = w[0]; now = time.time()
+                    for s, j in zip(("wrist_left", "wrist_right"), w[1]):
+                        if j is not None:
+                            files[s].write(j); stamps[s].write(f"{self.counts[s]},{now:.4f}\n"); self.counts[s] += 1
+                if time.time() - check_t > 5:
+                    check_t = time.time()
+                    if shutil.disk_usage(self.dir).free < 10 * 1024 ** 3:
+                        print("demo recording: under 10 GB free, stopping", flush=True); break
+                time.sleep(0.005)
+        except Exception as e:
+            print(f"demo recording error: {type(e).__name__}: {e}", flush=True)
+        finally:
+            for f in list(files.values()) + list(stamps.values()):
+                f.close()
+
+
 class ArmTeleop:
     def __init__(self, side, scale):
         self.side, self.scale = side, scale
@@ -880,13 +943,24 @@ def main():
     wrist = None if a.no_wrist else WristCams(sides=tuple(s for s in ("left", "right") if s not in a.wrist_off))
     tele = Teleop(a.dry, a.scale, a.head_only)
     rec = None if a.no_record else Recorder(video, wrist)
+    demo = DemoRecorder(video, wrist)
     tele.rec = rec
     print(f"teleop up ({'DRY: no servos' if a.dry else 'LIVE'}); open http://localhost:{a.port} in the Quest browser (adb reverse tcp:{a.port} tcp:{a.port})", flush=True)
 
     async def index(req):
         return web.FileResponse(HERE / "index.html")
 
+    allowed_origins = {f"http://localhost:{a.port}", f"http://127.0.0.1:{a.port}"}
+
+    def origin_ok(req):
+        """only our own page (or a tool without a browser Origin, e.g. curl) may drive the robot or record: a web page in the
+        laptop's browser could otherwise open ws://localhost and send poses that move the arms"""
+        o = req.headers.get("Origin")
+        return o is None or o in allowed_origins
+
     async def ws_handler(req):
+        if not origin_ok(req):
+            return web.Response(status=403, text="forbidden origin\n")
         ws = web.WebSocketResponse(max_msg_size=1 << 20); await ws.prepare(req)
         sockets.add(ws)
         await ws.send_str(json.dumps({"type": "config", "tan": video.tan, "wh": video.wh, "dry": a.dry,
@@ -935,7 +1009,19 @@ def main():
         for w in list(sockets):
             await w.close(code=1001, message=b"server shutting down")
 
+    async def record_start(req):                              # localhost only (the server binds 127.0.0.1)
+        if not origin_ok(req):
+            return web.Response(status=403, text="forbidden origin\n")
+        d = req.query.get("dir") or str(REC_ROOT / ("demo_" + time.strftime("%Y%m%d_%H%M%S")))
+        return web.Response(text=demo.start(d) + "\n")
+
+    async def record_stop(req):
+        if not origin_ok(req):
+            return web.Response(status=403, text="forbidden origin\n")
+        return web.Response(text=await asyncio.get_running_loop().run_in_executor(None, demo.stop) + "\n")
+
     app = web.Application(); app.router.add_get("/", index); app.router.add_get("/ws", ws_handler)
+    app.router.add_post("/record/start", record_start); app.router.add_post("/record/stop", record_stop)
     loop = asyncio.new_event_loop(); asyncio.set_event_loop(loop)
     runner = web.AppRunner(app, shutdown_timeout=2.0); loop.run_until_complete(runner.setup())
     loop.run_until_complete(web.TCPSite(runner, "127.0.0.1", a.port).start())
@@ -949,6 +1035,7 @@ def main():
         tele.shutdown(); print("robot parked", flush=True); video.close()
         if rec:
             rec.close()
+        demo.stop()
         if wrist:
             wrist.close()
         for step, limit in ((close_sockets, 3), (runner.cleanup, 5)):

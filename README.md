@@ -57,6 +57,23 @@ Background colour: grey = idle, green = moving, orange = at the reach limit or h
 
 **Reach:** the arm reaches farthest at table height with the gripper tilted about 30–40° down (about 46 cm from the arm's base). Pointing straight down, it reaches about 31 cm.
 
+## Recording a demo
+
+```bash
+tools/record_demo.sh start     # robot head + wrist cameras (30 fps, via the running server) plus extra USB cameras
+tools/record_demo.sh stop
+```
+
+The robot streams are saved as `robot/<stream>.mjpeg`, with a `.csv` of per-frame times. They are the straightened per-eye head views and both wrist cameras.
+
+Extra cameras are given by USB id in `DEMO_CAMS`, for example `DEMO_CAMS="operator=04f2:b7dd@1280x720 tabletop=32e6:9221@1920x1080"`. Each is recorded without re-encoding to `<name>.mkv`, with wall-clock timestamps, so all streams can be synced.
+
+The output goes to `~/xle_vr_demos/<date_time>/` by default. Expect about 1 GB per minute.
+
+A 1080p camera on the same USB controller as the two head cameras will not get bandwidth, so plug it in elsewhere. The script warns when a camera stops right away.
+
+The server accepts control and recording requests only from its own page (or from tools that send no browser Origin, such as curl).
+
 ## Tests
 
 ```bash

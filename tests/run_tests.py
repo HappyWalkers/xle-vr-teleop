@@ -163,6 +163,26 @@ def test_recorder_survives_a_bad_record():
     assert any(p.name.startswith("head_") for p in (r.dir / "frames").iterdir())
 
 
+def test_demo_recorder():
+    """full-rate demo recording: every new head and wrist frame is appended with its timestamp; start/stop are idempotent"""
+    class V:
+        latest = None
+    v, w = V(), V()
+    d = T.DemoRecorder(v, w); out = Path(os.environ["XLE_VR_SESSIONS"]) / "demo_test"
+    assert "recording" in d.start(out) and "already" in d.start(out)
+    for k in range(30):
+        v.latest = (k, 1000.0 + k / 30, [b"\xff\xd8L%d\xff\xd9" % k, b"\xff\xd8R\xff\xd9"])
+        if k % 2:
+            w.latest = (k, [b"\xff\xd8wl\xff\xd9", None])
+        time.sleep(1 / 30)
+    assert "stopped" in d.stop() and d.stop() == "not recording"
+    assert d.counts["head_left"] == 30 and d.counts["head_right"] == 30 and d.counts["wrist_right"] == 0, d.counts
+    assert 14 <= d.counts["wrist_left"] <= 16, d.counts
+    rows = open(out / "head_left.csv").read().splitlines()
+    assert rows[0] == "frame,t" and rows[1] == "0,1000.0000" and len(rows) == 31
+    assert (out / "head_left.mjpeg").read_bytes().count(b"\xff\xd8") == 30
+
+
 if __name__ == "__main__":
     names = sys.argv[1:] or [n for n in list(globals()) if n.startswith("test_")]
     failed = 0
