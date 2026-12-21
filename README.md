@@ -5,7 +5,7 @@ Meta Quest 3 teleoperation for an [XLeRobot](https://github.com/Vector-Wangel/XL
 - **Head:** the headset drives the head's pan and tilt. The two head cameras are shown as a stereo view, one camera per eye. Each picture is drawn where the head was looking when it was taken, so the view doesn't swim when you turn.
 - **Wrist cameras:** two screens fixed in front of you.
 - **Arms:** each controller drives its arm while the grip button is held, as a clutch. Moving your hand moves the robot's wrist. Tilting and twisting the controller turns the gripper. The trigger closes the gripper.
-- **Recording:** each session is saved (controller input, arm state, loads, plus 5 fps camera pictures), so problems can be replayed afterwards.
+- **Recording:** each session is saved (controller input, commanded and measured joint positions, loads, plus 5 fps camera pictures), so problems can be replayed afterwards.
 
 Everything runs on the laptop. The Quest only opens a web page: a WebXR page served at `http://localhost:8443` and reached through `adb reverse` over the USB cable.
 
@@ -48,7 +48,7 @@ In the headset, press **Enter VR**. To run it as a service, use `deploy/xle-vr.s
 | Your head | Turns and nods the robot head. At entry, the direction you face becomes the robot's forward, and looking about 10° below straight ahead shows the table. |
 | Grip (hold) | That arm follows your hand. Release to stop. The controller buzzes while the arm lags behind (for example at the reach limit). |
 | Controller tilt / twist | Gripper pitch / gripper roll (roll ×1.5, range −160° to 110°). |
-| Trigger | Closes that arm's gripper (it follows after the first pull). |
+| Trigger | Closes that arm's gripper (it follows after the first pull). Released, the gripper opens to 40 % (`XLE_GRIP_OPEN`): wider, the moving jaw leaves the wrist camera's view. |
 | A / X (hold) | That arm goes home. |
 | Right thumbstick press | Re-centres the view: where you face becomes forward. |
 | Left thumbstick | Moves the wrist screens up or down, and resizes them. |
@@ -74,6 +74,16 @@ The output goes to `~/xle_vr_demos/<date_time>/` by default. Expect about 1 GB p
 A 1080p camera on the same USB controller as the two head cameras will not get bandwidth, so plug it in elsewhere. The script warns when a camera stops right away.
 
 The server accepts control and recording requests only from its own page (or from tools that send no browser Origin, such as curl).
+
+### Splitting a long recording into episodes
+
+To record many tries in one go, keep one recording running and split it afterwards:
+
+```bash
+tools/split_session.py sessions/<stamp>/ticks.jsonl <demo dir>/robot episodes.json --sheets episode_sheets
+```
+
+The split uses the gripper and arm record only. An episode is one arm's grasps up to the grasp that carries something (the jaw tips move at least 5 cm while closed). Closes that open again in place are kept as regrasps. Each arm is split on its own, and the time between episodes (idle, resets by hand, headset off) is listed separately. With `--places`, the grasp and release spots get names (for example mats), given per arm in that arm's frame. The result is a proposal and says nothing about success: check it on the sheets, then fill in `outcome`, `task` and `notes`.
 
 ## Tests
 

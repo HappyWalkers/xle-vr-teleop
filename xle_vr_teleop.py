@@ -29,7 +29,7 @@ Safety (on top of the servos' own limits):
 - no pose for 0.5 s (headset off, page closed, cable out) = everything holds;
 - Ctrl-C / SIGTERM: each arm slides back and folds home, torque off only once home; the head returns to HEAD_HOME and keeps torque.
 
-Recording: while someone is in VR, every control tick (headset/controller input, arm state, loads) goes to
+Recording: while someone is in VR, every control tick (headset/controller input, arm state, loads, measured joints "pos") goes to
 <sessions>/<stamp>/ticks.jsonl and 5 fps head/wrist pictures to frames/ (see lib/xle_paths.py; --no-record turns it off).
 """
 import argparse
@@ -37,6 +37,7 @@ import asyncio
 import collections
 import json
 import math
+import os
 import queue
 import shutil
 import signal
@@ -135,6 +136,24 @@ def yaw_pitch_roll(q):
     yaw = math.degrees(math.atan2(-f[0], -f[2])); pitch = math.degrees(math.asin(max(-1, min(1, f[1]))))
     roll = math.degrees(math.asin(max(-1, min(1, r[1]))))
     return yaw, pitch, roll
+
+
+def grip_open_pct():
+    """XLE_GRIP_OPEN: % the gripper opens to with the trigger released (default 40, clamped to 10-100; a bad value falls back to 40).
+    Up to about 40 % both jaws stay in the wrist camera's view; at 50 % and more the moving jaw leaves it (12-20 test, both arms).
+    The block in the 12-20 data was grasped from 30 %."""
+    v = os.environ.get("XLE_GRIP_OPEN", "")
+    try:
+        f = float(v) if v.strip() else 40.0
+        if not math.isfinite(f):
+            raise ValueError
+        return min(100.0, max(10.0, f))
+    except ValueError:
+        print(f"XLE_GRIP_OPEN={v!r} is not a number; using 40", flush=True)
+        return 40.0
+
+
+GRIP_OPEN = grip_open_pct()
 
 
 class Bus:
@@ -640,7 +659,7 @@ class ArmTeleop:
         if c["trigger"] > 0.6:
             self.grip_armed = True
         if self.grip_armed:
-            self.grip_target = 70.0 * (1.0 - min(1.0, c["trigger"]))
+            self.grip_target = GRIP_OPEN * (1.0 - min(1.0, c["trigger"]))
         if not self.engaged or self.frozen:
             self.lag_cm = 0.0
             return
@@ -762,7 +781,7 @@ class Teleop:
             self.head_start = (2222, 3966); self.head_goal = list(self.head_start)
         self.peak = {s: {n: 0 for n in NAMES[:5]} for s in ("left", "right")}; self.peak_printed = None
         self.stop = False; self.tick_n = 0; self.head_hist = collections.deque(maxlen=120)     # (t, pan, tilt) measured, 4 s
-        self.rec = None; self.last_loads = {}
+        self.rec = None; self.last_loads = {}; self.last_pos = {}; self.pos_said = set(); self.tick_ms = collections.deque(maxlen=HZ * 30)
         self.thread = threading.Thread(target=self.loop, daemon=True); self.thread.start()
 
     def read_head(self, b):
@@ -802,7 +821,11 @@ class Teleop:
                 self.tick()
             except Exception as e:                                   # keep holding; report
                 self.status = f"tick error: {type(e).__name__}: {e}"
-            time.sleep(max(0.0, 1.0 / HZ - (time.time() - t0)))
+            dt = time.time() - t0; self.tick_ms.append(dt * 1000)
+            if self.tick_n == HZ * 30 or (self.tick_n % (HZ * 30) == 0 and max(self.tick_ms) > 1000 / HZ):
+                print(f"tick time over the last 30 s: median {sorted(self.tick_ms)[len(self.tick_ms) // 2]:.1f} ms, "
+                      f"max {max(self.tick_ms):.1f} ms (budget {1000 / HZ:.0f})", flush=True)   # once at 30 s, then only on overruns
+            time.sleep(max(0.0, 1.0 / HZ - dt))
 
     def tick(self):
         with self.lock:
@@ -847,7 +870,7 @@ class Teleop:
             self.rec.live = live
             if live:                                          # loads are from the previous tick
                 self.rec.put({"t": round(time.time(), 3), "pose": pose, "head_goal": [round(float(v), 1) for v in self.head_goal],
-                              "loads": dict(self.last_loads), "arms": {s: {
+                              "loads": dict(self.last_loads), "pos": dict(self.last_pos), "arms": {s: {
                                   "u": None if a.u is None else [round(float(v), 2) for v in a.u], "grip": None if a.grip is None else round(float(a.grip), 1),
                                   "engaged": a.engaged, "frozen": a.frozen, "reach": a.reach, "lag": round(a.lag_cm, 2),
                                   "floor": a.floor_hit, "homing": a.homing_active(),
@@ -866,12 +889,24 @@ class Teleop:
             return
         for s, b in self.buses.items():
             a = self.arms[s]; cal = b.cal["gripper"]
+            self.last_loads.pop(s, None); self.last_pos.pop(s, None)        # a tick that fails below leaves a gap, not old values
             goals = {n: 2048 + a.u[i] * TPD for i, n in enumerate(NAMES[:5])}
             goals["gripper"] = cal["range_min"] + a.grip / 100.0 * (cal["range_max"] - cal["range_min"])
             if s == "left":
                 goals["head_pan"], goals["head_tilt"] = self.head_goal
             b.write_goals(goals)
             loads = b.bus.sync_read("Present_Load", normalize=False, num_retry=1)          # load watch, every tick
+            try:                                                             # measured joints (deg) + gripper (%), for the record
+                p = b.bus.sync_read("Present_Position", NAMES, normalize=False, num_retry=0)   # arm only
+                self.last_pos[s] = [round((p[n] - 2048) / TPD, 2) for n in NAMES[:5]] + [
+                    round(100.0 * (p["gripper"] - cal["range_min"]) / (cal["range_max"] - cal["range_min"]), 1)]
+                if self.tick_n < HZ * 5 and s not in self.pos_said:
+                    print(f"{s}: measured joints {self.last_pos[s]}", flush=True); self.pos_said.add(s)   # once at start
+            except Exception as e:                                           # a missed read only leaves a gap in the record
+                self.last_pos.pop(s, None)
+                if s not in self.pos_said:
+                    print(f"{s}: measured-joint read failed ({type(e).__name__}: {e}); the record has gaps", flush=True)
+                    self.pos_said.add(s)
             self.last_loads[s] = {SHORT[n]: int(loads[n]) for n in NAMES[:5]}
             for n in NAMES[:5]:
                 self.peak[s][n] = max(self.peak[s][n], abs(loads[n]))

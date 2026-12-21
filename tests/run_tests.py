@@ -131,6 +131,50 @@ def test_grip_with_hand_still_moves_nothing():
         assert np.abs(np.array(a.u) - np.array(u)).max() < 0.5, (side, u, a.u)
 
 
+def test_gripper_open_setting():
+    """the trigger released opens the gripper to XLE_GRIP_OPEN (default 40: both jaws in the wrist view); bad values fall back"""
+    old = os.environ.get("XLE_GRIP_OPEN")
+    try:
+        for v, want in (("", 40.0), (" 35 ", 35.0), ("abc", 40.0), ("nan", 40.0), ("inf", 40.0), ("500", 100.0), ("0", 10.0)):
+            os.environ["XLE_GRIP_OPEN"] = v
+            assert T.grip_open_pct() == want, (v, T.grip_open_pct())
+        os.environ.pop("XLE_GRIP_OPEN")
+        assert T.grip_open_pct() == 40.0
+    finally:
+        if old is not None:
+            os.environ["XLE_GRIP_OPEN"] = old
+    a = T.ArmTeleop("right", 1.0); a.set_from([0, 30, -90, 60, -90], 4)
+    c = ctrl([0.2, 1.0, -0.3], qa((1, 0, 0), -40), grip=0.0)
+    c["trigger"] = 1.0; a.update(c, 0.0)                              # first pull arms the trigger: closed
+    assert a.grip_target == 0.0, a.grip_target
+    c["trigger"] = 0.0; a.update(c, 0.1)                              # released: open to GRIP_OPEN
+    assert a.grip_target == T.GRIP_OPEN, (a.grip_target, T.GRIP_OPEN)
+
+
+def test_split_session():
+    """episode splitting: the arms overlap in time, the right arm is held through two episodes, a tap after a release"""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+    import split_session as SP
+    rows = []
+    for k in range(int(16 * 30)):
+        t = k / 30
+        def arm(engaged, closed, pan):
+            return {"u": [pan, 30, -90, 60, -90], "grip": 0.0 if closed else 40.0, "engaged": engaged}
+        r_pan = 0 if t < 3 else min(40, (t - 3) * 15) if t < 11 else 40 - min(40, (t - 12.5) * 30) if t > 12.5 else 40
+        right = arm(1 <= t < 15, 3 <= t < 6 or 6.5 <= t < 6.8 or 11 <= t < 12 or 12.5 <= t < 14, r_pan)
+        left = arm(4 <= t < 10, 5 <= t < 9, 0 if t < 5 else -min(40, (t - 5) * 15))
+        rows.append({"t": 1000 + t, "arms": {"right": right, "left": left}})
+    eps, gaps, warnings, thr = SP.split(rows)
+    got = [(e["side"], round(e["start"] - 1000, 1), round(e["end"] - 1000, 1), [g["kind"] for g in e["grasps"]]) for e in eps]
+    assert not warnings and not gaps, (warnings, gaps)
+    assert got == [("right", 0.5, 7.8, ["carry", "tap"]), ("left", 3.5, 10.0, ["carry"]), ("right", 10.0, 15.0, ["regrasp", "carry"])], got
+    rows = [{"t": 2000 + k / 30, "arms": {"right": {"u": [(0 if k / 30 < 1 else min(40, (k / 30 - 1) * 30)), 30, -90, 60, -90],
+             "grip": 0.0 if 1 <= k / 30 < 3 or 3.5 <= k / 30 < 5.5 else 40.0, "engaged": True}}} for k in range(7 * 30)]
+    eps = SP.split(rows)[0]                                  # held arm closes again 0.5 s after a release: split at that close
+    got = [(round(e["start"] - 2000, 1), round(e["end"] - 2000, 1), [g["kind"] for g in e["grasps"]]) for e in eps]
+    assert got == [(0.0, 3.5, ["carry"]), (3.5, 6.5, ["regrasp"])], got
+
+
 def test_head_home_mapping():
     """looking 10 deg down shows the table view (HEAD_HOME) even if the head started elsewhere; the picture is drawn where you look"""
     tele = T.Teleop(True, 1.0, False); tele.head_start = (2500, 3635); tele.head_goal = [2500.0, 3635.0]
